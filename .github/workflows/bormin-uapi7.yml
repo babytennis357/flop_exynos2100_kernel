@@ -1,0 +1,117 @@
+name: Bormin BakaSU UAPI7 compile candidate
+
+on:
+  push:
+    branches:
+      - bormin-uapi7-test
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bormin-uapi7-test
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    if: github.repository == 'babytennis357/flop_exynos2100_kernel' && github.ref == 'refs/heads/bormin-uapi7-test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      USE_CCACHE: "0"
+      DO_TAR: "0"
+      DO_ZIP: "0"
+    steps:
+      - name: Free space on ephemeral runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h .
+
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify base and apply source-only experiment
+        run: |
+          set -euxo pipefail
+          mkdir -p bormin-evidence
+          git rev-parse HEAD | tee bormin-evidence/branch-commit.txt
+          git fetch --no-tags --depth=1 origin bb5590d6b1bd41a30b638986b0f1d553d77eb882
+          git diff --name-only FETCH_HEAD HEAD | tee bormin-evidence/branch-paths.txt
+          if grep -vE '^bormin-tests/|^\.github/workflows/bormin-uapi7\.yml$' bormin-evidence/branch-paths.txt | grep -q .; then
+            echo "Unexpected changes relative to installed Floppy source"
+            exit 1
+          fi
+          git apply --check --verbose bormin-tests/uapi7-kernel-candidate.patch
+          git apply --index bormin-tests/uapi7-kernel-candidate.patch
+          git diff --cached --check
+          git diff --cached --stat | tee bormin-evidence/source-diff-stat.txt
+          git diff --cached --name-only | tee bormin-evidence/source-paths.txt
+          if grep -v '^drivers/sukisu/' bormin-evidence/source-paths.txt | grep -q .; then
+            echo "Unexpected non-BakaSU change"
+            exit 1
+          fi
+          grep -q 'KERNEL_SU_UAPI_VERSION = 7;' drivers/sukisu/uapi/supercall.h
+          grep -q 'KSU_IOCTL_GET_UID_POLICY_SNAPSHOT' drivers/sukisu/kernel/supercall/dispatch.c
+          grep -q 'KSU_IOCTL_GET_UID_POLICY_EVENT_FD' drivers/sukisu/kernel/supercall/dispatch.c
+          cp bormin-tests/uapi7-kernel-candidate.patch bormin-evidence/
+          printf '%s\n' 'Partial UID policy backport, not full v1.0.0. Not validated on hardware. NOT FLASHABLE.' > bormin-evidence/STATUS.txt
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends             brotli zip unzip zstd tar lz4 cpio xz-utils flex bison bc kmod ccache             binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu binutils-arm-linux-gnueabi             gcc-arm-linux-gnueabi libssl-dev libelf-dev dwarves aria2 rsync python3
+          df -h .
+
+      - name: Get matching AOSP Clang r614150
+        run: |
+          set -euxo pipefail
+          tc="$(realpath "$GITHUB_WORKSPACE/..")/toolchains/aospclang"
+          mkdir -p "$tc"
+          archive="$RUNNER_TEMP/clang-r614150.tar.gz"
+          curl -fL --retry 4 --connect-timeout 30             'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz'             -o "$archive"
+          sha256sum "$archive" | tee bormin-evidence/clang-archive-sha256.txt
+          tar -xf "$archive" -C "$tc"
+          rm -f "$archive"
+          "$tc/bin/clang" --version | tee bormin-evidence/clang-version.txt
+          grep -F 'r614150' bormin-evidence/clang-version.txt
+          df -h .
+
+      - name: Build original BakaSU variant without flash packaging
+        run: |
+          set -euxo pipefail
+          # Original build script; s=BakaSU, q=quiet; no Telegram or external release.
+          bash do_build.sh sq
+          test -s out/arch/arm64/boot/Image
+          test -s out/.config
+          for flag in CONFIG_KSU CONFIG_KSU_SUKI CONFIG_KSU_SUSFS; do
+            grep -Fx "$flag=y" out/.config
+          done
+          cp out/.config bormin-evidence/kernel.config
+          sha256sum out/arch/arm64/boot/Image | tee bormin-evidence/image-sha256.txt
+          if test -f out/include/config/kernel.release; then cp out/include/config/kernel.release bormin-evidence/; fi
+          if test -f out/System.map; then
+            grep -E 'ksu_uid_policy|ksu_get_uid_policy' out/System.map > bormin-evidence/uid-policy-symbols.txt || true
+          fi
+          # No Image or flashable ZIP is published by this initial compile check.
+          echo 'Compile completed; hardware compatibility is still unverified.' >> bormin-evidence/STATUS.txt
+
+      - name: Collect logs even on failure
+        if: always()
+        run: |
+          mkdir -p bormin-evidence
+          if test -f log.txt; then cp log.txt bormin-evidence/build.log; tail -n 100 log.txt; fi
+          df -h . | tee bormin-evidence/disk.txt
+
+      - name: Upload compilation evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bormin-UAPI7-compile-evidence-NO-FLASHEAR
+          path: bormin-evidence/
+          include-hidden-files: false
+          retention-days: 7
+          if-no-files-found: warn
