@@ -1,0 +1,826 @@
+diff --git a/drivers/sukisu/kernel/Kbuild b/drivers/sukisu/kernel/Kbuild
+--- a/drivers/sukisu/kernel/Kbuild
++++ b/drivers/sukisu/kernel/Kbuild
+@@ -2,6 +2,7 @@ kernelsu-objs := core/init.o
+ kernelsu-objs += policy/allowlist.o
+ kernelsu-objs += policy/app_profile.o
+ kernelsu-objs += policy/feature.o
++kernelsu-objs += policy/uid_policy.o
+ kernelsu-objs += feature/sucompat.o
+ kernelsu-objs += feature/kernel_umount.o
+ kernelsu-objs += feature/sulog.o
+diff --git a/drivers/sukisu/kernel/manager/manager.c b/drivers/sukisu/kernel/manager/manager.c
+--- a/drivers/sukisu/kernel/manager/manager.c
++++ b/drivers/sukisu/kernel/manager/manager.c
+@@ -4,6 +4,7 @@
+ #include <linux/cred.h>
+ #include <linux/sched.h>
+ #include "manager_identity.h"
++#include "policy/uid_policy.h"
+ #include "ksu.h"
+ #include "uapi/supercall.h"
+ #include "compat/kernel_compat.h"
+@@ -66,10 +67,12 @@ void ksu_register_manager(u32 uid, u8 signature_index)
+     node->appid = appid;
+     node->signature_index = signature_index;
+ 
++    mutex_lock(&ksu_uid_policy_mutex);
+     spin_lock(&ksu_manager_list_write_lock);
+ 
+     if (ksu_is_manager_uid(uid)) {
+         spin_unlock(&ksu_manager_list_write_lock);
++        mutex_unlock(&ksu_uid_policy_mutex);
+         kfree(node);
+         return;
+     }
+@@ -78,63 +81,80 @@ void ksu_register_manager(u32 uid, u8 signature_index)
+ 
+     spin_unlock(&ksu_manager_list_write_lock);
+ 
+-    if (ksu_last_manager_appid == KSU_INVALID_APPID)
+-        ksu_last_manager_appid = appid;
++    if (READ_ONCE(ksu_last_manager_appid) == (u16)KSU_INVALID_APPID)
++        WRITE_ONCE(ksu_last_manager_appid, appid);
++
++    ksu_uid_policy_changed();
++    mutex_unlock(&ksu_uid_policy_mutex);
++    ksu_uid_policy_notify();
+     return;
+ }
+ 
+ void ksu_unregister_manager(u32 uid)
+ {
+     struct ksu_manager_node *node, *pos, *tmp;
+     bool mark_another_manager = false;
++    bool changed = false;
+ 
+     if (!ksu_is_manager_uid(uid))
+         return;
+ 
+     u16 appid = uid % PER_USER_RANGE;
+ 
+-    if (ksu_last_manager_appid == appid)
++    mutex_lock(&ksu_uid_policy_mutex);
++
++    if (READ_ONCE(ksu_last_manager_appid) == appid)
+         mark_another_manager = true;
+ 
+     spin_lock(&ksu_manager_list_write_lock);
+ 
+     list_for_each_entry_safe (pos, tmp, &ksu_manager_appid_list, list) {
+         if (pos->appid == appid) {
+             list_del_rcu(&pos->list);
+-            spin_unlock(&ksu_manager_list_write_lock);
+             kfree_rcu(pos, rcu);
+-            return;
++            changed = true;
++            break;
+         }
+ 
+         if (mark_another_manager) {
+-            ksu_last_manager_appid = appid;
++            WRITE_ONCE(ksu_last_manager_appid, pos->appid);
+             mark_another_manager = false;
+         }
+     }
+ 
+     spin_unlock(&ksu_manager_list_write_lock);
+ 
+     if (mark_another_manager)
+-        ksu_last_manager_appid = KSU_INVALID_APPID;
++        WRITE_ONCE(ksu_last_manager_appid, KSU_INVALID_APPID);
++
++    if (changed)
++        ksu_uid_policy_changed();
++    mutex_unlock(&ksu_uid_policy_mutex);
++
++    if (changed)
++        ksu_uid_policy_notify();
+     return;
+ }
+ 
+ void ksu_unregister_manager_by_signature_index(u8 signature_index)
+ {
+     struct ksu_manager_node *node, *pos, *tmp;
+     bool mark_another_manager = false;
++    bool changed = false;
+     u16 last_each_alive_appid = KSU_INVALID_APPID;
+ 
++    mutex_lock(&ksu_uid_policy_mutex);
+     spin_lock(&ksu_manager_list_write_lock);
+ 
+     list_for_each_entry_safe (pos, tmp, &ksu_manager_appid_list, list) {
+         if (pos->signature_index == signature_index) {
+-            if (pos->appid == ksu_last_manager_appid) {
++            if (pos->appid == READ_ONCE(ksu_last_manager_appid)) {
+                 mark_another_manager = true;
+             }
+ 
+             list_del_rcu(&pos->list);
+             kfree_rcu(pos, rcu);
++            changed = true;
+         } else {
+             last_each_alive_appid = pos->appid;
+         }
+@@ -143,21 +163,40 @@ void ksu_unregister_manager_by_signature_index(u8 signature_index)
+     spin_unlock(&ksu_manager_list_write_lock);
+ 
+     if (mark_another_manager)
+-        ksu_last_manager_appid = last_each_alive_appid;
++        WRITE_ONCE(ksu_last_manager_appid, last_each_alive_appid);
++
++    if (changed)
++        ksu_uid_policy_changed();
++    mutex_unlock(&ksu_uid_policy_mutex);
++
++    if (changed)
++        ksu_uid_policy_notify();
+ }
+ 
+ void ksu_unregister_all_manager(void)
+ {
+     struct ksu_manager_node *node, *pos, *tmp;
++    bool changed = false;
+ 
++    mutex_lock(&ksu_uid_policy_mutex);
+     spin_lock(&ksu_manager_list_write_lock);
+ 
+     list_for_each_entry_safe (pos, tmp, &ksu_manager_appid_list, list) {
+         list_del_rcu(&pos->list);
+         kfree_rcu(pos, rcu);
++        changed = true;
+     }
+ 
+     spin_unlock(&ksu_manager_list_write_lock);
++
++    if (changed) {
++        WRITE_ONCE(ksu_last_manager_appid, KSU_INVALID_APPID);
++        ksu_uid_policy_changed();
++    }
++    mutex_unlock(&ksu_uid_policy_mutex);
++
++    if (changed)
++        ksu_uid_policy_notify();
+ }
+ 
+ bool ksu_has_manager(void)
+diff --git a/drivers/sukisu/kernel/manager/manager_identity.h b/drivers/sukisu/kernel/manager/manager_identity.h
+--- a/drivers/sukisu/kernel/manager/manager_identity.h
++++ b/drivers/sukisu/kernel/manager/manager_identity.h
+@@ -60,7 +60,7 @@ extern u16 ksu_last_manager_appid;
+ 
+ static inline void ksu_mark_manager(u32 uid)
+ {
+-    ksu_last_manager_appid = uid % PER_USER_RANGE;
++    WRITE_ONCE(ksu_last_manager_appid, uid % PER_USER_RANGE);
+ }
+ 
+ extern bool is_manager(void);
+diff --git a/drivers/sukisu/kernel/manager/pkg_observer.c b/drivers/sukisu/kernel/manager/pkg_observer.c
+--- a/drivers/sukisu/kernel/manager/pkg_observer.c
++++ b/drivers/sukisu/kernel/manager/pkg_observer.c
+@@ -68,8 +68,14 @@ static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct i
+     return 0;
+ }
+ 
++static void ksu_free_mark(struct fsnotify_mark *mark)
++{
++    kfree(mark);
++}
++
+ static const struct fsnotify_ops ksu_ops = {
+     .handle_inode_event = ksu_handle_inode_event,
++    .free_mark = ksu_free_mark,
+ };
+ 
+ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark **out)
+@@ -152,6 +158,7 @@ int ksu_observer_init(void)
+ void __exit ksu_observer_exit(void)
+ {
+     unwatch_one_dir(&g_watch);
+-    fsnotify_put_group(g);
++    // Wait for mark callbacks before module code is freed.
++    fsnotify_destroy_group(g);
+     pr_info("%s: done.\n", __func__);
+ }
+diff --git a/drivers/sukisu/kernel/policy/allowlist.c b/drivers/sukisu/kernel/policy/allowlist.c
+--- a/drivers/sukisu/kernel/policy/allowlist.c
++++ b/drivers/sukisu/kernel/policy/allowlist.c
+@@ -38,6 +38,8 @@ static inline int __must_check ksu_kref_get_unless_zero(struct kref *kref)
+ #include "runtime/ksud_boot.h"
+ #include "selinux/selinux.h"
+ #include "policy/allowlist.h"
++#include "policy/uid_policy.h"
++#include "uapi/supercall.h"
+ #include "manager/manager_identity.h"
+ #include "infra/su_mount_ns.h"
+ #include "feature/shell_su_adb_only.h"
+@@ -49,11 +51,10 @@ static inline int __must_check ksu_kref_get_unless_zero(struct kref *kref)
+ #define KSU_APP_PROFILE_PRESERVE_UID 9999 // NOBODY_UID
+ #define KSU_DEFAULT_SELINUX_DOMAIN "u:r:" KERNEL_SU_DOMAIN ":s0"
+ 
+-static DEFINE_MUTEX(allowlist_mutex);
+-
+ // default profiles, these may be used frequently, so we cache it
+ static struct root_profile default_root_profile;
+-static struct non_root_profile default_non_root_profile;
++// This means that we will umount modules by default!
++static struct non_root_profile default_non_root_profile = { .umount_modules = true };
+ 
+ static void __init init_default_profiles()
+ {
+@@ -68,9 +69,6 @@ static void __init init_default_profiles()
+     default_root_profile.namespaces = KSU_NS_INHERITED;
+     strcpy(default_root_profile.selinux_domain, KSU_DEFAULT_SELINUX_DOMAIN);
+ 
+-    // This means that we will umount modules by default!
+-    default_non_root_profile.umount_modules = true;
+-
+     default_root_profile.flags = 0;
+ }
+ 
+@@ -122,6 +120,63 @@ static inline bool forbid_system_uid(uid_t uid)
+     return uid < SHELL_UID && uid != SYSTEM_UID;
+ }
+ 
++static bool uid_policy_allow_su(uid_t uid, const struct app_profile *profile)
++{
++    if (forbid_system_uid(uid))
++        return false;
++
++    if (unlikely(ksu_is_manager_uid(uid))) {
++        // manager is always allowed!
++        return true;
++    }
++
++    if (unlikely(allow_shell) && uid == SHELL_UID)
++        return true;
++
++    return profile && profile->allow_su;
++}
++
++static bool uid_policy_should_umount(uid_t uid, const struct app_profile *profile)
++{
++    if (unlikely(ksu_is_manager_uid(uid))) {
++        // we should not umount on manager!
++        return false;
++    }
++#ifdef CONFIG_KSU_DISABLE_POLICY
++    return !uid_policy_allow_su(uid, profile);
++#else
++    if (!profile) {
++        // no app profile found, it must be non root app
++        return READ_ONCE(default_non_root_profile.umount_modules);
++    }
++    if (profile->allow_su) {
++        // if found and it is granted to su, we shouldn't umount for it
++        return false;
++    }
++    // found an app profile
++    if (profile->nrp_config.use_default)
++        return READ_ONCE(default_non_root_profile.umount_modules);
++    return profile->nrp_config.profile.umount_modules;
++#endif
++}
++
++static bool default_uid_policy_umount(void)
++{
++#ifdef CONFIG_KSU_DISABLE_POLICY
++    return true;
++#else
++    return READ_ONCE(default_non_root_profile.umount_modules);
++#endif
++}
++
++static bool uid_policy_equal(const struct app_profile *old, const struct app_profile *new)
++{
++    uid_t uid = new->curr_uid;
++
++    return uid_policy_allow_su(uid, old) == uid_policy_allow_su(uid, new) &&
++           uid_policy_should_umount(uid, old) == uid_policy_should_umount(uid, new);
++}
++
+ static bool profile_valid(struct app_profile *profile)
+ {
+     if (!profile) {
+@@ -173,6 +228,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+ {
+     struct perm_data *p, *np;
+     int result = 0;
++    bool changed = false;
+ 
+     if (!profile_valid(profile)) {
+         pr_err("Failed to set app profile: invalid profile!\n");
+@@ -195,7 +251,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+         return -EINVAL;
+     }
+ 
+-    mutex_lock(&allowlist_mutex);
++    mutex_lock(&ksu_uid_policy_mutex);
+ 
+     hash_for_each_possible (allow_list, p, list, profile->curr_uid) {
+         if (profile->curr_uid == p->profile.curr_uid) {
+@@ -211,6 +267,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+             }
+             kref_init(&np->ref);
+             memcpy(&np->profile, profile, sizeof(*profile));
++            changed = profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID && !uid_policy_equal(&p->profile, profile);
+             hlist_replace_rcu(&p->list, &np->list);
+             put_perm_data(p);
+             goto out;
+@@ -243,17 +300,25 @@ int ksu_set_app_profile(struct app_profile *profile)
+ 
+     hash_add_rcu(allow_list, &np->list, np->profile.curr_uid);
+     ++allow_list_count;
++    changed = profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID;
+ 
+ out:
+     result = 0;
+ 
+     if (unlikely(profile->curr_uid == KSU_APP_PROFILE_PRESERVE_UID)) {
+         // set default non root profile
+-        default_non_root_profile.umount_modules = profile->nrp_config.profile.umount_modules;
++        bool old_umount = default_uid_policy_umount();
++
++        WRITE_ONCE(default_non_root_profile.umount_modules, profile->nrp_config.profile.umount_modules);
++        changed = old_umount != default_uid_policy_umount();
+     }
+ 
+ out_unlock:
+-    mutex_unlock(&allowlist_mutex);
++    if (changed)
++        ksu_uid_policy_changed();
++    mutex_unlock(&ksu_uid_policy_mutex);
++    if (changed)
++        ksu_uid_policy_notify();
+     return result;
+ }
+ 
+@@ -266,12 +331,7 @@ bool __ksu_is_allow_uid(uid_t uid)
+         return false;
+     }
+ 
+-    if (unlikely(ksu_is_manager_uid(uid))) {
+-        // manager is always allowed!
+-        return true;
+-    }
+-
+-    if (unlikely(allow_shell) && uid == SHELL_UID) {
++    if (uid_policy_allow_su(uid, NULL)) {
+         return true;
+     }
+ 
+@@ -306,32 +366,19 @@ bool __ksu_is_allow_uid_for_current(uid_t uid)
+ 
+ bool ksu_uid_should_umount(uid_t uid)
+ {
+-    struct app_profile *profile;
+-    bool res;
+-
+     if (unlikely(ksu_is_manager_uid(uid))) {
+         // we should not umount on manager!
+         return false;
+     }
+ #ifdef CONFIG_KSU_DISABLE_POLICY
+     return !__ksu_is_allow_uid(uid);
+ #else
++    struct app_profile *profile;
++    bool res;
++
+     rcu_read_lock();
+     profile = ksu_get_app_profile(uid);
+-    if (!profile) {
+-        // no app profile found, it must be non root app
+-        res = default_non_root_profile.umount_modules;
+-    } else if (profile->allow_su) {
+-        // if found and it is granted to su, we shouldn't umount for it
+-        res = false;
+-    } else {
+-        // found an app profile
+-        if (profile->nrp_config.use_default) {
+-            res = default_non_root_profile.umount_modules;
+-        } else {
+-            res = profile->nrp_config.profile.umount_modules;
+-        }
+-    }
++    res = uid_policy_should_umount(uid, profile);
+     rcu_read_unlock();
+ 
+     if (profile)
+@@ -340,6 +387,40 @@ bool ksu_uid_should_umount(uid_t uid)
+ #endif
+ }
+ 
++int ksu_get_uid_policy_snapshot(struct ksu_get_uid_policy_snapshot_cmd *cmd, struct ksu_uid_policy *entries)
++{
++    struct perm_data *p;
++    u32 count = 0;
++    int bucket;
++
++    mutex_lock(&ksu_uid_policy_mutex);
++    hash_for_each (allow_list, bucket, p, list) {
++        uid_t uid = p->profile.curr_uid;
++
++        if (uid == KSU_APP_PROFILE_PRESERVE_UID)
++            continue;
++        if (count < cmd->capacity) {
++            entries[count] = (struct ksu_uid_policy){
++                .uid = uid,
++                .allow_su = uid_policy_allow_su(uid, &p->profile),
++                .umount_modules = uid_policy_should_umount(uid, &p->profile),
++            };
++        }
++        count++;
++    }
++    cmd->generation = ksu_uid_policy_generation();
++    cmd->count = count;
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++    cmd->manager_appid = READ_ONCE(ksu_last_manager_appid);
++#else
++    cmd->manager_appid = 0;
++#endif
++    cmd->default_umount_modules = default_uid_policy_umount();
++    mutex_unlock(&ksu_uid_policy_mutex);
++
++    return count > cmd->capacity ? -ENOSPC : 0;
++}
++
+ void ksu_put_app_profile(struct app_profile *profile)
+ {
+     struct perm_data *p = container_of(profile, struct perm_data, profile);
+@@ -476,14 +557,14 @@ void do_persistent_allow_list(void *unused)
+         goto out;
+     }
+ 
+-    mutex_lock(&allowlist_mutex);
++    mutex_lock(&ksu_uid_policy_mutex);
+     hash_for_each (allow_list, i, p, list) {
+         pr_info("save allow list, name: %s uid :%d, allow: %d\n", p->profile.key, p->profile.curr_uid,
+                 p->profile.allow_su);
+ 
+         ksu_kernel_write_compat(fp, &p->profile, sizeof(p->profile), &off);
+     }
+-    mutex_unlock(&allowlist_mutex);
++    mutex_unlock(&ksu_uid_policy_mutex);
+ 
+ out:
+     revert_creds(saved);
+@@ -583,7 +664,7 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
+         return;
+     }
+ 
+-    mutex_lock(&allowlist_mutex);
++    mutex_lock(&ksu_uid_policy_mutex);
+     hash_for_each_safe (allow_list, i, tmp, np, list) {
+         uid_t uid = np->profile.curr_uid;
+         char *package = np->profile.key;
+@@ -596,9 +677,12 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
+             --allow_list_count;
+         }
+     }
+-    mutex_unlock(&allowlist_mutex);
++    if (modified)
++        ksu_uid_policy_changed();
++    mutex_unlock(&ksu_uid_policy_mutex);
+ 
+     if (modified) {
++        ksu_uid_policy_notify();
+         smp_mb();
+         ksu_persistent_allow_list();
+     }
+@@ -616,10 +700,10 @@ void __exit ksu_allowlist_exit(void)
+     int i;
+ 
+     // free allowlist
+-    mutex_lock(&allowlist_mutex);
++    mutex_lock(&ksu_uid_policy_mutex);
+     hash_for_each_safe (allow_list, i, tmp, np, list) {
+         hlist_del(&np->list);
+         put_perm_data(np);
+     }
+-    mutex_unlock(&allowlist_mutex);
++    mutex_unlock(&ksu_uid_policy_mutex);
+ }
+diff --git a/drivers/sukisu/kernel/policy/allowlist.h b/drivers/sukisu/kernel/policy/allowlist.h
+--- a/drivers/sukisu/kernel/policy/allowlist.h
++++ b/drivers/sukisu/kernel/policy/allowlist.h
+@@ -5,6 +5,9 @@
+ #include <linux/uidgid.h>
+ #include "policy/app_profile.h"
+ 
++struct ksu_get_uid_policy_snapshot_cmd;
++struct ksu_uid_policy;
++
+ #define PER_USER_RANGE 100000
+ #define WEBVIEW_ZYGOTE_UID 1053
+ #define FIRST_APPLICATION_UID 10000
+@@ -45,6 +48,7 @@ void ksu_put_app_profile(struct app_profile *);
+ int ksu_set_app_profile(struct app_profile *);
+ 
+ bool ksu_uid_should_umount(uid_t uid);
++int ksu_get_uid_policy_snapshot(struct ksu_get_uid_policy_snapshot_cmd *cmd, struct ksu_uid_policy *entries);
+ struct root_profile *ksu_get_root_profile(uid_t uid);
+ // only used to put the root_profile returned by ksu_get_root_profile
+ void ksu_put_root_profile(struct root_profile *);
+diff --git a/drivers/sukisu/kernel/policy/uid_policy.c b/drivers/sukisu/kernel/policy/uid_policy.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/sukisu/kernel/policy/uid_policy.c
+@@ -0,0 +1,165 @@
++#include <linux/anon_inodes.h>
++#include <linux/atomic.h>
++#include <linux/err.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/limits.h>
++#include <linux/mm.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++
++#include "compat/kernel_compat.h"
++#include "policy/allowlist.h"
++#include "policy/uid_policy.h"
++#include "uapi/supercall.h"
++
++DEFINE_MUTEX(ksu_uid_policy_mutex);
++static atomic64_t policy_generation = ATOMIC64_INIT(1);
++static DECLARE_WAIT_QUEUE_HEAD(policy_wait);
++
++struct uid_policy_reader {
++    struct mutex read_mutex;
++    atomic64_t generation;
++};
++
++u64 ksu_uid_policy_generation(void)
++{
++    return atomic64_read(&policy_generation);
++}
++
++void ksu_uid_policy_changed(void)
++{
++    lockdep_assert_held(&ksu_uid_policy_mutex);
++    atomic64_inc(&policy_generation);
++}
++
++void ksu_uid_policy_notify(void)
++{
++    wake_up_interruptible_poll(&policy_wait, EPOLLIN | EPOLLRDNORM);
++}
++
++int ksu_uid_policy_get_snapshot(void __user *arg)
++{
++    struct ksu_get_uid_policy_snapshot_cmd cmd;
++    struct ksu_uid_policy *entries = NULL;
++    u32 capacity;
++    int ret;
++
++    if (copy_from_user(&cmd, arg, sizeof(cmd)))
++        return -EFAULT;
++    if (cmd.reserved[0] || cmd.reserved[1] || cmd.reserved[2])
++        return -EINVAL;
++
++    /* The profile table has at most U16_MAX entries. Bound user allocations. */
++    capacity = min_t(u32, cmd.capacity, U16_MAX);
++    if (capacity) {
++        entries = vmalloc(capacity * sizeof(*entries));
++        if (!entries)
++            return -ENOMEM;
++    }
++
++    ret = ksu_get_uid_policy_snapshot(&cmd, entries);
++    if (!ret && cmd.count && copy_to_user((void __user *)(uintptr_t)cmd.entries, entries, cmd.count * sizeof(*entries)))
++        ret = -EFAULT;
++    if ((!ret || ret == -ENOSPC) && copy_to_user(arg, &cmd, sizeof(cmd)))
++        ret = -EFAULT;
++
++    vfree(entries);
++    return ret;
++}
++
++static bool uid_policy_reader_ready(struct uid_policy_reader *reader)
++{
++    return ksu_uid_policy_generation() != atomic64_read(&reader->generation);
++}
++
++static ssize_t uid_policy_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++    struct uid_policy_reader *reader = file->private_data;
++    struct ksu_uid_policy_event event;
++    int ret;
++
++    if (!count)
++        return 0;
++    if (count < sizeof(event))
++        return -EINVAL;
++
++    if (file->f_flags & O_NONBLOCK) {
++        if (!mutex_trylock(&reader->read_mutex))
++            return -EAGAIN;
++    } else {
++        ret = mutex_lock_interruptible(&reader->read_mutex);
++        if (ret)
++            return ret;
++    }
++
++    while (!uid_policy_reader_ready(reader)) {
++        if (file->f_flags & O_NONBLOCK) {
++            ret = -EAGAIN;
++            goto out;
++        }
++        ret = wait_event_interruptible(policy_wait, uid_policy_reader_ready(reader));
++        if (ret)
++            goto out;
++    }
++
++    event.generation = ksu_uid_policy_generation();
++    if (copy_to_user(buf, &event, sizeof(event))) {
++        ret = -EFAULT;
++        goto out;
++    }
++
++    /* A change during copy_to_user must remain visible to the next read. */
++    atomic64_set(&reader->generation, event.generation);
++    ret = sizeof(event);
++out:
++    mutex_unlock(&reader->read_mutex);
++    return ret;
++}
++
++// typedef unsigned __bitwise __poll_t;
++static unsigned __bitwise uid_policy_poll(struct file *file, poll_table *wait)
++{
++    struct uid_policy_reader *reader = file->private_data;
++
++    poll_wait(file, &policy_wait, wait);
++    return uid_policy_reader_ready(reader) ? EPOLLIN | EPOLLRDNORM : 0;
++}
++
++static int uid_policy_release(struct inode *inode, struct file *file)
++{
++    kfree(file->private_data);
++    return 0;
++}
++
++static const struct file_operations uid_policy_fops = {
++    .owner = THIS_MODULE,
++    .read = uid_policy_read,
++    .poll = uid_policy_poll,
++    .release = uid_policy_release,
++};
++
++int ksu_uid_policy_get_event_fd(void __user *arg)
++{
++    struct ksu_get_uid_policy_event_fd_cmd cmd;
++    struct uid_policy_reader *reader;
++    int fd;
++
++    if (copy_from_user(&cmd, arg, sizeof(cmd)))
++        return -EFAULT;
++    if (cmd.flags || cmd.reserved || cmd.generation > ksu_uid_policy_generation())
++        return -EINVAL;
++
++    reader = kzalloc(sizeof(*reader), GFP_KERNEL);
++    if (!reader)
++        return -ENOMEM;
++    mutex_init(&reader->read_mutex);
++    atomic64_set(&reader->generation, cmd.generation);
++
++    fd = anon_inode_getfd("[ksu_uid_policy]", &uid_policy_fops, reader, O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        kfree(reader);
++    return fd;
++}
+diff --git a/drivers/sukisu/kernel/policy/uid_policy.h b/drivers/sukisu/kernel/policy/uid_policy.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/sukisu/kernel/policy/uid_policy.h
+@@ -0,0 +1,19 @@
++#ifndef __KSU_H_UID_POLICY
++#define __KSU_H_UID_POLICY
++
++#include <linux/mutex.h>
++#include <linux/types.h>
++#include <linux/uaccess.h>
++
++/* Serializes profile and manager changes with snapshots. */
++extern struct mutex ksu_uid_policy_mutex;
++
++u64 ksu_uid_policy_generation(void);
++/* Caller holds ksu_uid_policy_mutex. Wake readers after releasing it. */
++void ksu_uid_policy_changed(void);
++void ksu_uid_policy_notify(void);
++
++int ksu_uid_policy_get_snapshot(void __user *arg);
++int ksu_uid_policy_get_event_fd(void __user *arg);
++
++#endif
+diff --git a/drivers/sukisu/kernel/supercall/dispatch.c b/drivers/sukisu/kernel/supercall/dispatch.c
+--- a/drivers/sukisu/kernel/supercall/dispatch.c
++++ b/drivers/sukisu/kernel/supercall/dispatch.c
+@@ -32,6 +32,7 @@
+ #endif
+ #include "feature/dynamic_manager.h"
+ #include "policy/app_profile.h"
++#include "policy/uid_policy.h"
+ 
+ #ifdef CONFIG_KSU_TOOLKIT_SUPPORT
+ #include <linux/utsname.h> // utsname() and uts_sem
+@@ -1342,6 +1342,18 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
+         .handler = do_lookup_symbols,
+         .perm_check = only_root
+     },
++    {
++        .cmd = KSU_IOCTL_GET_UID_POLICY_SNAPSHOT,
++        .name = "GET_UID_POLICY_SNAPSHOT",
++        .handler = ksu_uid_policy_get_snapshot,
++        .perm_check = manager_or_root
++    },
++    {
++        .cmd = KSU_IOCTL_GET_UID_POLICY_EVENT_FD,
++        .name = "GET_UID_POLICY_EVENT_FD",
++        .handler = ksu_uid_policy_get_event_fd,
++        .perm_check = manager_or_root
++    },
+     // downstream begin
+     { 
+         .cmd = KSU_IOCTL_GET_FULL_VERSION,
+@@ -1378,7 +1390,7 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
+         .name = NULL, 
+         .handler = NULL, 
+         .perm_check = NULL 
+-    } // Sentine
++    } // Sentinel
+ };
+ // clang-format on
+ 
+diff --git a/drivers/sukisu/uapi/supercall.h b/drivers/sukisu/uapi/supercall.h
+--- a/drivers/sukisu/uapi/supercall.h
++++ b/drivers/sukisu/uapi/supercall.h
+@@ -20,7 +20,8 @@
+ // 4: add KSU_GET_INFO_FLAG_BUNDLED
+ // 5: add EVENT_SERVICES with a start/skip result
+ // 6: add KSU_IOCTL_LOOKUP_SYMBOLS and KSU_GET_INFO_FLAG_PREINIT; modules.rc and preinit may live under /metadata/vold/ksu
+-static const __u32 KERNEL_SU_UAPI_VERSION = 6;
++// 7: UID policy snapshots and change notifications
++static const __u32 KERNEL_SU_UAPI_VERSION = 7;
+ 
+ /* Magic numbers for reboot hook to install fd */
+ DEFINE_KSU_UAPI_CONST(__u32, KSU_INSTALL_MAGIC1, 0xDEADBEEF)
+@@ -175,6 +176,46 @@ DEFINE_KSU_UAPI_CONST(__u8, KSU_UMOUNT_GETLIST_LEGACY, 108) // get list (legacy)
+ DEFINE_KSU_UAPI_CONST(__u8, KSU_UMOUNT_GETSIZE_NEW, 200) // get list size (new (with flags))
+ DEFINE_KSU_UAPI_CONST(__u8, KSU_UMOUNT_GETLIST_NEW, 201) // get list (new (with flags))
+ 
++/* UID grants do not include checks that depend on a particular process. */
++struct ksu_uid_policy {
++    __u32 uid;
++    __u8 allow_su; /* Effective UID grant */
++    __u8 umount_modules; /* Effective module unmount policy */
++    __u16 reserved;
++};
++
++/*
++ * Returns all recorded UIDs except the default profile at UID 9999.
++ * Entries and metadata describe one generation. Entry order is not defined.
++ * Generations belong to the current kernel module instance, not persistent storage.
++ * On ENOSPC, count and metadata are returned without copying any entries.
++ */
++struct ksu_get_uid_policy_snapshot_cmd {
++    __aligned_u64 entries; /* Input: pointer to ksu_uid_policy array */
++    __aligned_u64 generation; /* Output: snapshot generation */
++    __u32 capacity; /* Input: array capacity in entries */
++    __u32 count; /* Output: required entry count */
++    __u32 manager_appid; /* Output: 0xffffffff if no manager */
++    __u8 default_umount_modules; /* Output: default for ordinary unrecorded UIDs */
++    __u8 reserved[3]; /* Input: must be 0; output: 0 */
++};
++
++/*
++ * Returns a CLOEXEC fd. poll reports POLLIN when generation has changed.
++ * read returns one ksu_uid_policy_event and only then advances this fd's
++ * generation. Read the event before fetching a new snapshot. Changes may be
++ * combined. Independent fds have independent cursors; dup shares a cursor.
++ */
++struct ksu_get_uid_policy_event_fd_cmd {
++    __aligned_u64 generation; /* Input: last snapshot generation, or 0 for an initial event */
++    __u32 flags; /* Input: must be 0 */
++    __u32 reserved; /* Input: must be 0 */
++};
++
++struct ksu_uid_policy_event {
++    __aligned_u64 generation;
++};
++
+ /*
+  * Batch kernel image symbol lookup. Returns the number of symbols found; the
+  * address of a symbol that does not exist in the running kernel is set to 0.
+@@ -260,6 +301,8 @@ DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_SET_INIT_PGRP, _IO('K', 19))
+ DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_GET_SULOG_FD, _IOW('K', 20, struct ksu_get_sulog_fd_cmd))
+ DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT, _IO('K', 21))
+ DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_LOOKUP_SYMBOLS, _IOW('K', 22, struct ksu_lookup_symbols_cmd))
++DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_GET_UID_POLICY_SNAPSHOT, _IOWR('K', 24, struct ksu_get_uid_policy_snapshot_cmd))
++DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_GET_UID_POLICY_EVENT_FD, _IOW('K', 25, struct ksu_get_uid_policy_event_fd_cmd))
+ 
+ // Downstream add IOCTL command definitions
+ DEFINE_KSU_UAPI_CONST(__u32, KSU_IOCTL_GET_FULL_VERSION, _IOC(_IOC_READ, 'K', 100, 0))
